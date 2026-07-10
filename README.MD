@@ -1,5 +1,7 @@
 # Arduino nRF24L01 Game-Show Buzzers
 
+[Русская версия](README.ru.md)
+
 [![Arduino CI](https://github.com/ejuo/arduino-nrf24l01-buzzer/actions/workflows/arduino.yml/badge.svg)](https://github.com/ejuo/arduino-nrf24l01-buzzer/actions/workflows/arduino.yml)
 
 A wireless quiz-buzzer system for Arduino Nano and nRF24L01 radios. One
