@@ -1,0 +1,42 @@
+name: Arduino CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  compile:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        sketch:
+          - NF24-BK-MASTER
+          - NF24-BK-BUZZER
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v5
+
+      - name: Install Arduino CLI
+        uses: arduino/setup-arduino-cli@v2
+        with:
+          version: 1.5.1
+
+      - name: Install AVR core and libraries
+        run: |
+          arduino-cli core update-index
+          arduino-cli core install arduino:avr@1.8.8
+          arduino-cli lib install RF24@1.6.1 DFRobotDFPlayerMini@1.0.6
+
+      - name: Compile ${{ matrix.sketch }}
+        run: >-
+          arduino-cli compile
+          --clean
+          --fqbn arduino:avr:nano:cpu=atmega328
+          --libraries "$GITHUB_WORKSPACE/libraries"
+          "$GITHUB_WORKSPACE/${{ matrix.sketch }}"
