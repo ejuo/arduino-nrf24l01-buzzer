@@ -1,84 +1,223 @@
+#include <Arduino.h>
+#include <NF24BK.h>
+#include <RF24.h>
 #include <SPI.h>
-#include "nRF24L01.h"
-#include "RF24.h"
-#include "printf.h"
-#include "D:/1/arduino-nrf24l01-buzzer-master/NF24-BK/NF24BK.h" // change path! Relative path not works in Win.
 
-RF24 radio(9, 10);
+void setup();
+void loop();
 
-#define BUTTON_PIN 5
-#define LIGHT_PIN 4
+namespace {
 
-byte buzzerId = 9; // id of the buzzer, can be anything from 0-255
+constexpr uint8_t kRadioCePin = 9;
+constexpr uint8_t kRadioCsnPin = 10;
+constexpr uint8_t kButtonPin = 5;
+constexpr uint8_t kLightPin = 4;
+constexpr uint32_t kButtonDebounceMilliseconds = 30;
 
-void setup() {
-  Serial.begin(57600);
+// Change this value for every physical buzzer and keep the master's allow-list
+// in sync. Values 0 and 255 are reserved by the protocol.
+constexpr uint8_t kBuzzerId = 1;
+static_assert(nf24bk::isValidBuzzerId(kBuzzerId),
+              "Buzzer ID must be in the range 1-254");
 
-  printf_begin();
-  printf("*** SWITCH (%2d) ***\n\r",buzzerId);
+enum class BuzzerState : uint8_t {
+  Unarmed,
+  Prepared,
+  Armed,
+  Winner
+};
 
-  initRadio(radio);
-  radio.setPALevel(RF24_PA_LOW);		  // Set power level for stable connecting
-  radio.setPayloadSize(4);                
-  setPipes(radio, pipes[0], pipes[1]);
+RF24 radio(kRadioCePin, kRadioCsnPin);
+nf24bk::DebouncedButton buzzerButton(kButtonPin,
+                                     kButtonDebounceMilliseconds);
+bool radioAvailable = false;
+bool hasRound = false;
+bool buttonReleaseRequired = false;
+uint8_t currentRound = 0;
+uint8_t preparedRound = 0;
+BuzzerState buzzerState = BuzzerState::Unarmed;
 
-  pinMode(LIGHT_PIN, OUTPUT);
-  pinMode(BUTTON_PIN, INPUT_PULLUP);
-
-  light(true);
-  delay(500);
-  light(false);
-  delay(500);
-
-  radio.startListening();
+void setLight(bool enabled) {
+  digitalWrite(kLightPin, enabled ? HIGH : LOW);
 }
 
-long lastPress = 0;
+void logRejectedMessage(const __FlashStringHelper* reason) {
+  Serial.print(F("Ignored radio message: "));
+  Serial.println(reason);
+}
 
-void loop(void) {
-  if (isButtonPressed() && millis()-lastPress > 100) {
-    sendButtonPressed();
-    radio.startListening();
-    lastPress = millis();
-  }
+void processIncomingMessages() {
+  uint8_t pipeNumber = 0;
+  while (radio.available(&pipeNumber)) {
+    nf24bk::Message message;
+    radio.read(&message, sizeof(message));
 
-  if (radio.available()) {
-    radio.read(&bk_msg, sizeof(bk_msg));
-    printf("Received (DEVICE/CMD): (%2d,%2d) !\n\r",bk_msg.device,bk_msg.cmd);
-    if (bk_msg.device == buzzerId) {
-      switch (bk_msg.cmd) {
-        case BK_LIGHT_ON:
-          light(true);
-          break;
-        case BK_LIGHT_OFF:
-          light(false);
-          break;
+    if (message.version != nf24bk::kProtocolVersion) {
+      logRejectedMessage(F("unsupported protocol version"));
+      continue;
+    }
+
+    if (!nf24bk::isKnownCommand(message.command)) {
+      logRejectedMessage(F("unknown command"));
+      continue;
+    }
+
+    const bool isRoundCommit =
+        pipeNumber == 2 &&
+        message.device == nf24bk::kBroadcastDeviceId;
+
+    if (isRoundCommit) {
+      if (message.command != nf24bk::Command::ArmRound) {
+        logRejectedMessage(F("invalid broadcast command"));
+        continue;
       }
+
+      if (buzzerState == BuzzerState::Prepared &&
+          message.round == preparedRound) {
+        currentRound = preparedRound;
+        hasRound = true;
+        buttonReleaseRequired = buttonReleaseRequired ||
+                                buzzerButton.isRawPressed() ||
+                                buzzerButton.isPressed();
+        buzzerState = BuzzerState::Armed;
+        setLight(false);
+        Serial.print(F("Round committed and armed: "));
+        Serial.println(currentRound);
+        continue;
+      }
+
+      if (hasRound && buzzerState == BuzzerState::Armed &&
+          message.round == currentRound) {
+        Serial.println(F("Ignored duplicate round commit"));
+        continue;
+      }
+
+      logRejectedMessage(F("round commit without matching preparation"));
+      continue;
+    }
+
+    if (pipeNumber != 1 || message.device != kBuzzerId) {
+      logRejectedMessage(F("wrong device ID or radio pipe"));
+      continue;
+    }
+
+    if (message.command == nf24bk::Command::ArmRound) {
+      if (hasRound && message.round == currentRound &&
+          (buzzerState == BuzzerState::Armed ||
+           buzzerState == BuzzerState::Winner)) {
+        logRejectedMessage(F("duplicate ArmRound for active round"));
+        continue;
+      }
+
+      const bool roundIsFresh =
+          !hasRound ||
+          nf24bk::isCurrentOrNewerRound(message.round, currentRound);
+      if (!roundIsFresh) {
+        logRejectedMessage(F("stale ArmRound"));
+        continue;
+      }
+
+      preparedRound = message.round;
+      buttonReleaseRequired = buttonReleaseRequired ||
+                              buzzerButton.isRawPressed() ||
+                              buzzerButton.isPressed();
+      buzzerState = BuzzerState::Prepared;
+      setLight(false);
+      Serial.print(F("Prepared for round "));
+      Serial.println(preparedRound);
+      continue;
+    }
+
+    if (!hasRound || message.round != currentRound) {
+      logRejectedMessage(F("stale round"));
+      continue;
+    }
+
+    switch (message.command) {
+      case nf24bk::Command::LightOn:
+        buzzerState = BuzzerState::Winner;
+        setLight(true);
+        Serial.println(F("Winner light on"));
+        break;
+      case nf24bk::Command::LightOff:
+        buzzerState = BuzzerState::Unarmed;
+        setLight(false);
+        Serial.println(F("Winner light off"));
+        break;
+      case nf24bk::Command::ButtonPressed:
+        logRejectedMessage(F("ButtonPressed is not a downlink command"));
+        break;
+      case nf24bk::Command::ArmRound:
+        break;
     }
   }
 }
 
-boolean isButtonPressed() {
-  return digitalRead(BUTTON_PIN) == LOW;
+bool sendButtonPressed() {
+  const nf24bk::Message message = nf24bk::makeMessage(
+      currentRound, kBuzzerId, nf24bk::Command::ButtonPressed);
+
+  radio.stopListening(nf24bk::kMasterAddress);
+  const bool delivered = radio.write(&message, sizeof(message));
+  radio.startListening();
+
+  Serial.print(F("Button event for round "));
+  Serial.print(currentRound);
+  Serial.println(delivered ? F(" delivered") : F(" delivery failed"));
+  return delivered;
 }
 
-void light(boolean on) {
-  digitalWrite(LIGHT_PIN, on ? HIGH : LOW);
+}  // namespace
+
+void setup() {
+  Serial.begin(57600);
+  Serial.print(F("NF24BK buzzer starting, ID "));
+  Serial.println(kBuzzerId);
+
+  pinMode(kLightPin, OUTPUT);
+  setLight(false);
+  buzzerButton.begin();
+
+  radioAvailable = nf24bk::initializeRadio(radio);
+  if (!radioAvailable) {
+    Serial.println(F("RF24 initialization failed; check wiring and 3.3 V power"));
+    return;
+  }
+
+  uint8_t ownAddress[nf24bk::kRadioAddressWidth];
+  nf24bk::buzzerAddress(kBuzzerId, ownAddress);
+  radio.openReadingPipe(1, ownAddress);
+  radio.openReadingPipe(2, nf24bk::kBroadcastAddress);
+  radio.setAutoAck(2, false);
+  radio.startListening();
+  Serial.println(F("RF24 buzzer listening; waiting for ArmRound"));
 }
 
+void loop() {
+  const uint32_t now = millis();
+  const nf24bk::ButtonEvent buttonEvent = buzzerButton.update(now);
 
-boolean sendButtonPressed() {
-  Serial.print("Send Button press ...");
-  radio.stopListening();
-  Serial.print("Stop listening ...");
+  if (!radioAvailable) {
+    return;
+  }
 
-  bk_msg.device = buzzerId;
-  bk_msg.cmd = BK_BTN_PRESSED;
+  processIncomingMessages();
 
-  bool send = radio.write(&bk_msg, sizeof(bk_msg));
-  Serial.print("Send: ");
-  Serial.println(send);
+  if (buttonEvent == nf24bk::ButtonEvent::Released) {
+    buttonReleaseRequired = false;
+    return;
+  }
 
-  return send;
+  if (buttonEvent != nf24bk::ButtonEvent::Pressed) {
+    return;
+  }
+
+  if (buttonReleaseRequired || !hasRound ||
+      buzzerState != BuzzerState::Armed) {
+    buttonReleaseRequired = true;
+    Serial.println(F("Button press ignored: release required or round not armed"));
+    return;
+  }
+
+  sendButtonPressed();
 }
-
